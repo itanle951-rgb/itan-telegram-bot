@@ -31,6 +31,8 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", os.environ.get("GOOGLE_API_KEY
 START_TIME = time.time()
 BASE_DIR = Path(__file__).resolve().parent
 PENDING_DRAFTS = {}
+IN_MEMORY_USED_PHOTOS = []
+IN_MEMORY_LAST_LAYOUT = -1
 bot_application = None
 
 # ==============================================================================
@@ -539,7 +541,8 @@ def prepare_publish_draft_sync(topic: str, website: str = "athanh") -> dict:
         article["title"],
         topic,
         img_path,
-        highlights=article.get("banner_highlights")
+        highlights=article.get("banner_highlights"),
+        image_prompt=article.get("image_prompt")
     )
     record_publish_history(title=article["title"])
 
@@ -732,10 +735,11 @@ def wrap_render_lines(text, font, max_width, draw):
         lines.append(' '.join(current_line))
     return lines
 
-def find_best_photo_from_library(query: str, exclude_urls: list[str] = None) -> tuple[str, str]:
-    """Tìm ảnh thực tế ĐÚNG CHỦ ĐỀ từ photo_library.json (cách ly theo nhóm ngành hàng + xoay vòng chống trùng).
-    Trả về (image_url, category_name)
+def find_best_photo_from_library(query: str, exclude_urls: list[str] = None) -> tuple[str, str, str]:
+    """Tìm ảnh thực tế ĐÚNG CHỦ ĐỀ từ photo_library.json (cách ly ngành hàng + chống lặp tuyệt đối trong RAM & GitHub).
+    Trả về (image_url, category_name, product_name)
     """
+    global IN_MEMORY_USED_PHOTOS
     query_lower = (query or "").lower()
     lib_path = BASE_DIR / "data" / "photo_library.json"
     if not lib_path.exists():
@@ -744,7 +748,7 @@ def find_best_photo_from_library(query: str, exclude_urls: list[str] = None) -> 
     recent_used = set(exclude_urls or [])
     if not recent_used:
         hist = load_publish_history()
-        recent_used = set(hist.get("recent_photos", [])[-12:])
+        recent_used = set(hist.get("recent_photos", [])[-12:]) | set(IN_MEMORY_USED_PHOTOS[-12:])
 
     domain_rules = [
         ("Đèn LED", ["đèn led", "âm trần", "downlight", "rạng đông", "mắt trâu", "bán nguyệt", "highbay", "ốp tường", "ốp trần", "chiếu sáng", "ánh sáng"]),
@@ -773,174 +777,249 @@ def find_best_photo_from_library(query: str, exclude_urls: list[str] = None) -> 
                     if domain_photos:
                         photos = domain_photos
 
+                last_url = IN_MEMORY_USED_PHOTOS[-1] if IN_MEMORY_USED_PHOTOS else ""
                 scored = []
                 for item_p in photos:
                     url = item_p.get("raw_url", "")
                     score = sum(len(kw) for kw in item_p.get("keywords", []) if kw.lower() in query_lower)
-                    scored.append((score, url in recent_used, item_p))
+                    scored.append((score, url in recent_used, url == last_url, item_p))
 
                 fresh = [item for item in scored if not item[1]]
+                if not fresh:
+                    fresh = [item for item in scored if not item[2]]
                 pool = fresh if fresh else scored
 
-                max_score = max(item[0] for item in pool)
+                # Sắp xếp theo điểm giảm dần và luôn giữ ít nhất 2 ứng viên nếu có thể để tránh kẹt 1 ảnh
+                pool.sort(key=lambda x: x[0], reverse=True)
+                max_score = pool[0][0]
                 if max_score > 0:
-                    top_candidates = [item[2] for item in pool if item[0] >= max(1, int(max_score * 0.7))]
+                    top_candidates = [item[3] for item in pool if item[0] >= max(1, int(max_score * 0.55))]
+                    if len(top_candidates) < 2 and len(pool) >= 2:
+                        top_candidates = [item[3] for item in pool[:min(3, len(pool))]]
                 elif matched_cat_prefixes:
-                    top_candidates = [item[2] for item in pool]
+                    top_candidates = [item[3] for item in pool]
                 else:
-                    scene_pool = [item[2] for item in pool if "Kho & Cửa Hàng" in (item[2].get("category") or "")]
-                    top_candidates = scene_pool if scene_pool else [item[2] for item in pool]
+                    scene_pool = [item[3] for item in pool if "Kho & Cửa Hàng" in (item[3].get("category") or "")]
+                    top_candidates = scene_pool if scene_pool else [item[3] for item in pool]
 
                 chosen = random.choice(top_candidates)
                 chosen_url = chosen.get("raw_url")
+                IN_MEMORY_USED_PHOTOS = (IN_MEMORY_USED_PHOTOS + [chosen_url])[-20:]
                 record_publish_history(photo_url=chosen_url)
-                return chosen_url, chosen.get("category", "Kỹ Thuật Điện Bắc Ninh")
+                return chosen_url, chosen.get("category", "Kỹ Thuật Điện Bắc Ninh"), chosen.get("name", "Thiết Bị Điện Duy Phong")
         except Exception as e:
             logger.warning(f"Lỗi đọc photo_library.json: {e}")
 
     fallback_url = "https://raw.githubusercontent.com/itanle951-rgb/thietbidien-bacninh/main/assets/images/kho-day-cap-thiet-bi.jpg"
+    IN_MEMORY_USED_PHOTOS = (IN_MEMORY_USED_PHOTOS + [fallback_url])[-20:]
     record_publish_history(photo_url=fallback_url)
-    return fallback_url, "Tổng Kho Duy Phong"
+    return fallback_url, "Tổng Kho Duy Phong", "Tổng Kho Thiết Bị Điện Duy Phong"
 
-def create_luxury_graphic_banner(title: str, subtitle: str, output_path: str, highlights: list[str] = None):
-    """Tạo banner đồ họa Luxury Black & Gold (#0B0F17 & #D4AF37) lấy ảnh nền từ Thư Viện Ảnh A Thành (có xoay vòng layout)."""
+
+def _fetch_image_rgba(url: str, timeout: int = 10):
+    import urllib.request
+    from io import BytesIO
+    from PIL import Image
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return Image.open(BytesIO(resp.read())).convert("RGBA")
+
+
+def create_luxury_graphic_banner(title: str, subtitle: str, output_path: str, highlights: list[str] = None, image_prompt: str = None):
+    """Tạo Banner 3 Bố Cục Đa Dạng: Kết hợp nền AI Pollinations.ai mới tinh + Ảnh sản phẩm thật sáng rõ (không bao giờ lặp khuôn)."""
+    global IN_MEMORY_LAST_LAYOUT
     try:
         from PIL import Image, ImageDraw, ImageEnhance
+        import urllib.parse
         width, height = 1200, 675
-        variant_idx = random.randint(0, 2)
 
-        # 1. Tải ảnh thực tế từ Kho Ảnh Riêng Biệt của Website A Thành (có chống trùng ảnh)
-        base = None
-        matched_url, matched_cat = find_best_photo_from_library(f"{title} {subtitle}")
+        # Xoay vòng 3 bố cục khác nhau, không bao giờ lặp bố cục liền kề
+        avail_layouts = [i for i in [0, 1, 2] if i != IN_MEMORY_LAST_LAYOUT]
+        layout_idx = random.choice(avail_layouts)
+        IN_MEMORY_LAST_LAYOUT = layout_idx
+
+        # 3 Bảng màu thương hiệu sang trọng
+        themes = [
+            ((11, 15, 23), (212, 175, 55, 255), (243, 229, 171, 255), (212, 175, 55, 190)),    # Obsidian Black & Royal Gold
+            ((7, 26, 25), (16, 185, 129, 255), (167, 243, 208, 255), (16, 185, 129, 190)),    # Deep Emerald & Mint Gold
+            ((24, 15, 12), (245, 158, 11, 255), (253, 230, 138, 255), (245, 158, 11, 190)),   # Espresso Bronze & Champagne
+        ]
+        base_rgb, accent, accent_light, accent_border = themes[layout_idx]
+        white = (255, 255, 255, 255)
+        text_muted = (195, 208, 224, 255)
+
+        # 1. Lấy ảnh sản phẩm thật đúng ngành hàng
+        matched_url, matched_cat, matched_name = find_best_photo_from_library(f"{title} {subtitle}")
+        product_img = None
         try:
-            import urllib.request
-            req = urllib.request.Request(matched_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                from io import BytesIO
-                base = Image.open(BytesIO(resp.read())).convert("RGBA")
-                base = base.resize((width, height), Image.Resampling.LANCZOS)
-                logger.info(f"✓ Đã nạp ảnh nền thực tế (chống trùng): {matched_url}")
+            product_img = _fetch_image_rgba(matched_url, timeout=8)
+            logger.info(f"✓ Nạp ảnh sản phẩm thật: {matched_url}")
         except Exception as e:
-            logger.warning(f"Không thể nạp ảnh từ photo_library ({e}), dùng nền màu sang trọng.")
-            base = None
+            logger.warning(f"Không thể tải ảnh sản phẩm ({e})")
 
-        if not base:
-            base = Image.new("RGBA", (width, height), (15, 23, 42, 255))
+        # 2. Gọi Pollinations.ai tạo bối cảnh kiến trúc / công trình mới tinh (seed ngẫu nhiên)
+        ai_bg = None
+        try:
+            scene_desc = image_prompt or f"Modern architectural interior lighting and electrical engineering for {subtitle}"
+            full_prompt = f"{scene_desc}, architectural photography, clean luxury lighting, dark moody atmosphere, 8k, no text"
+            encoded = urllib.parse.quote(full_prompt)
+            seed = random.randint(1000, 999999)
+            pol_url = f"https://image.pollinations.ai/prompt/{encoded}?width=1200&height=675&nologo=true&seed={seed}"
+            ai_bg = _fetch_image_rgba(pol_url, timeout=14)
+            ai_bg = ai_bg.resize((width, height), Image.Resampling.LANCZOS)
+            logger.info(f"✓ Đã sinh nền AI mới (seed={seed}) qua Pollinations.ai")
+        except Exception as e:
+            logger.warning(f"Pollinations.ai chưa phản hồi kịp ({e}), dùng nền sản phẩm/màu.")
+
+        if ai_bg is not None:
+            base = ImageEnhance.Brightness(ai_bg).enhance(0.42)
+        elif product_img is not None:
+            base = ImageEnhance.Brightness(product_img.resize((width, height), Image.Resampling.LANCZOS)).enhance(0.32)
         else:
-            enhancer = ImageEnhance.Brightness(base)
-            base = enhancer.enhance(0.38 if variant_idx != 1 else 0.34)
+            base = Image.new("RGBA", (width, height), (*base_rgb, 255))
 
-        # 2. Gradient mờ tối Dark Navy / Charcoal theo biến thể
+        # Phủ gradient nhẹ giữ chiều sâu cho chữ dễ đọc
         overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         d_over = ImageDraw.Draw(overlay)
-        base_rgb = [(11, 15, 23), (18, 16, 14), (10, 18, 28)][variant_idx]
-        for x in range(width):
-            alpha = int(145 + (110 * (1 - (x / width) ** 0.8)))
-            d_over.line([(x, 0), (x, height)], fill=(*base_rgb, alpha))
-        for y in range(height):
-            alpha_v = int(55 * (y / height))
-            d_over.line([(0, y), (width, y)], fill=(*base_rgb, alpha_v))
+        if layout_idx == 0:
+            for x in range(width):
+                alpha = int(220 - (140 * (x / width)))
+                d_over.line([(x, 0), (x, height)], fill=(*base_rgb, max(60, alpha)))
+        else:
+            for y in range(height):
+                alpha = int(110 + (125 * (y / height)))
+                d_over.line([(0, y), (width, y)], fill=(*base_rgb, alpha))
 
         composed = Image.alpha_composite(base, overlay)
         draw = ImageDraw.Draw(composed)
 
-        # 3. Viền đôi mạ vàng Luxury Gold (#D4AF37) hoặc Champagne
-        gold_palettes = [
-            ((212, 175, 55, 255), (243, 229, 171, 255), (212, 175, 55, 180)),
-            ((234, 179, 8, 255), (254, 240, 138, 255), (234, 179, 8, 180)),
-            ((196, 154, 69, 255), (245, 230, 196, 255), (196, 154, 69, 180)),
-        ]
-        gold, gold_light, gold_border = gold_palettes[variant_idx]
-        white = (255, 255, 255, 255)
-        text_muted = (180, 195, 215, 255)
+        # Khung viền trang nhã
+        margin = 22
+        draw.rounded_rectangle([margin, margin, width - margin, height - margin], radius=16, outline=accent_border, width=2)
 
-        margin = 24
-        draw.rounded_rectangle([margin, margin, width - margin, height - margin], radius=16, outline=gold_border, width=2)
-        draw.rounded_rectangle([margin + 6, margin + 6, width - margin - 6, height - margin - 6], radius=12, outline=(60, 50, 20, 120), width=1)
+        # Chuẩn bị 3 điểm nhấn
+        if highlights and isinstance(highlights, list) and len(highlights) >= 2:
+            bullets = [str(h)[:64] for h in highlights[:3]]
+        else:
+            bullets = [
+                f"Giải pháp thực tế: {subtitle[:52]}",
+                "100% hàng chính hãng đầy đủ hóa đơn VAT & CO/CQ",
+                "Tổng Kho Duy Phong: 549 Ngô Gia Tự, TP. Bắc Ninh"
+            ]
 
-        # 4. Top Header Brand Bar
-        font_brand = get_render_font(20)
-        font_cat = get_render_font(18)
-        
+        font_brand = get_render_font(19)
+        font_cat = get_render_font(17)
+        font_bullet = get_render_font(20)
+        font_footer = get_render_font(19)
+        font_hotline = get_render_font(23)
+
+        # Header Brand Bar chung
         cat_text = f"  👑 {matched_cat.upper()}  "
         bbox_cat = draw.textbbox((0, 0), cat_text, font=font_cat)
-        badge_w = (bbox_cat[2] - bbox_cat[0]) + 20
-        draw.rounded_rectangle([50, 45, 50 + badge_w, 45 + 36], radius=8, fill=(*gold[:3], 240))
-        draw.text((60, 52), cat_text, fill=(11, 15, 23, 255), font=font_cat)
+        badge_w = (bbox_cat[2] - bbox_cat[0]) + 18
+        draw.rounded_rectangle([48, 42, 48 + badge_w, 76], radius=8, fill=(*accent[:3], 240))
+        draw.text((57, 49), cat_text, fill=(11, 15, 23, 255), font=font_cat)
 
-        brand_sub = "TỔNG KHO THIẾT BỊ ĐIỆN DUY PHONG — BẮC NINH"
+        brand_sub = "TỔNG KHO DUY PHONG — BẮC NINH"
         bbox_brand = draw.textbbox((0, 0), brand_sub, font=font_brand)
-        draw.text((width - 60 - (bbox_brand[2] - bbox_brand[0]), 52), brand_sub, fill=gold_light, font=font_brand)
+        draw.text((width - 52 - (bbox_brand[2] - bbox_brand[0]), 49), brand_sub, fill=accent_light, font=font_brand)
 
-        # 5. Tiêu đề chính (Title) chuẩn Tiếng Việt
-        font_title = get_render_font(44)
-        title_lines = wrap_render_lines(title, font_title, 1000, draw)
-        if len(title_lines) > 3:
-            font_title = get_render_font(36)
-            title_lines = wrap_render_lines(title, font_title, 1000, draw)
+        if layout_idx == 0 and product_img is not None:
+            # === LAYOUT 0: CHỮ BÊN TRÁI + THẺ ẢNH SẢN PHẨM THẬT SÁNG RÕ BÊN PHẢI ===
+            font_title = get_render_font(40)
+            title_lines = wrap_render_lines(title, font_title, 650, draw)
+            if len(title_lines) > 3:
+                font_title = get_render_font(34)
+                title_lines = wrap_render_lines(title, font_title, 650, draw)
 
-        start_y = 135
-        line_spacing = 58 if font_title.size >= 42 else 48
-        for i, line in enumerate(title_lines[:3]):
-            y = start_y + (i * line_spacing)
-            draw.text((52, y + 2), line, fill=(0, 0, 0, 240), font=font_title)
-            draw.text((50, y), line, fill=white if i > 0 else gold_light, font=font_title)
+            start_y = 120
+            line_sp = 52 if font_title.size >= 38 else 44
+            for i, line in enumerate(title_lines[:3]):
+                y = start_y + i * line_sp
+                draw.text((50, y + 2), line, fill=(0, 0, 0, 230), font=font_title)
+                draw.text((48, y), line, fill=accent_light if i == 0 else white, font=font_title)
 
-        # 6. Dải phân cách mạ vàng
-        sep_y = start_y + (len(title_lines[:3]) * line_spacing) + 20
-        sep_w = [350, 460, 280][variant_idx]
-        draw.line([(50, sep_y), (sep_w, sep_y)], fill=gold, width=3)
-        draw.ellipse([sep_w - 2, sep_y - 4, sep_w + 6, sep_y + 4], fill=gold)
+            sep_y = start_y + len(title_lines[:3]) * line_sp + 18
+            draw.line([(48, sep_y), (320, sep_y)], fill=accent, width=3)
 
-        # 7. Box 3 Điểm Nhấn Thực Chiến (Ưu tiên highlights riêng của từng bài từ AI)
-        font_bullet = get_render_font(21)
-        bullet_y = sep_y + 25
+            by = sep_y + 24
+            for b in bullets:
+                draw.ellipse([52, by + 6, 62, by + 16], fill=accent)
+                draw.text((72, by), b, fill=(235, 240, 248, 255), font=font_bullet)
+                by += 38
 
-        if highlights and isinstance(highlights, list) and len(highlights) >= 2:
-            bullets = [str(h)[:68] for h in highlights[:3]]
+            # Khung Spotlight Sản Phẩm bên phải (750..1150, 110..520)
+            card_x1, card_y1, card_x2, card_y2 = 755, 115, 1148, 525
+            draw.rounded_rectangle([card_x1, card_y1, card_x2, card_y2], radius=16, fill=(20, 28, 44, 235), outline=accent, width=2)
+            thumb = ImageEnhance.Brightness(product_img).enhance(1.05).resize((365, 330), Image.Resampling.LANCZOS)
+            composed.paste(thumb, (card_x1 + 14, card_y1 + 14))
+            draw = ImageDraw.Draw(composed)
+            cap = matched_name[:34]
+            font_cap = get_render_font(17)
+            bbox_c = draw.textbbox((0, 0), cap, font=font_cap)
+            draw.text((card_x1 + (393 - (bbox_c[2] - bbox_c[0])) // 2, card_y2 - 44), cap, fill=accent_light, font=font_cap)
+
+        elif layout_idx == 2 and product_img is not None:
+            # === LAYOUT 2: TẠP CHÍ (ẢNH THẬT SÁNG RÕ PHÍA TRÊN TRÁI + NỘI DUNG DƯỚI) ===
+            card_x1, card_y1, card_x2, card_y2 = 48, 100, 420, 355
+            draw.rounded_rectangle([card_x1, card_y1, card_x2, card_y2], radius=14, fill=(20, 28, 44, 240), outline=accent, width=2)
+            thumb = ImageEnhance.Brightness(product_img).enhance(1.05).resize((352, 235), Image.Resampling.LANCZOS)
+            composed.paste(thumb, (card_x1 + 10, card_y1 + 10))
+            draw = ImageDraw.Draw(composed)
+
+            font_title = get_render_font(38)
+            title_lines = wrap_render_lines(title, font_title, 690, draw)
+            if len(title_lines) > 4:
+                font_title = get_render_font(32)
+                title_lines = wrap_render_lines(title, font_title, 690, draw)
+
+            start_y = 110
+            line_sp = 48 if font_title.size >= 36 else 40
+            for i, line in enumerate(title_lines[:4]):
+                y = start_y + i * line_sp
+                draw.text((452, y + 2), line, fill=(0, 0, 0, 230), font=font_title)
+                draw.text((450, y), line, fill=accent_light if i == 0 else white, font=font_title)
+
+            # Box 3 điểm nhấn bên dưới toàn chiều ngang
+            draw.rounded_rectangle([48, 382, width - 48, 545], radius=12, fill=(15, 23, 42, 215), outline=accent_border, width=1)
+            by = 402
+            for b in bullets:
+                draw.ellipse([70, by + 6, 80, by + 16], fill=accent)
+                draw.text((92, by), b, fill=(235, 240, 248, 255), font=font_bullet)
+                by += 42
+
         else:
-            q_all = f"{title} {subtitle}".lower()
-            if "cadisun" in q_all:
-                bullets = [
-                    "Chứng nhận CO/CQ & Tem QR chống hàng giả 100%",
-                    "Lõi đồng tinh khiết 99.99%, vỏ PVC chống cháy đạt chuẩn",
-                    "Giá ưu đãi theo khối lượng đơn hàng tại Tổng Kho Duy Phong"
-                ]
-            elif "trần phú" in q_all or "tran phu" in q_all:
-                bullets = [
-                    "Dây cáp điện Trần Phú chính hãng tem cào phủ QR code",
-                    "Đủ tiết diện 1.5mm², 2.5mm², 4.0mm², 6.0mm² chuẩn nhà máy",
-                    "Đầy đủ chứng từ xuất xưởng & giao nhanh tại Bắc Ninh"
-                ]
-            elif any(k in q_all for k in ["aptomat", "rcbo", "mcb", "tủ điện", "chống giật"]):
-                bullets = [
-                    "Thiết bị đóng cắt an toàn, ngắt dòng rò tức thì trong 0.03s",
-                    "RCBO 30mA bảo vệ chống điện giật tuyệt đối cho gia đình",
-                    "Kỹ sư A Thành tư vấn sơ đồ phân tầng tủ điện an toàn"
-                ]
-            else:
-                bullets = [
-                    f"Giải pháp thực tế: {subtitle[:55]}",
-                    "100% hàng chính hãng đầy đủ hóa đơn VAT & CO/CQ",
-                    "Tổng Kho Duy Phong: 549 Ngô Gia Tự, TP. Bắc Ninh"
-                ]
+            # === LAYOUT 1: CẢNH AI TOÀN KHUNG + TIÊU ĐỀ LỚN + HỘP THÔNG TIN ===
+            font_title = get_render_font(44)
+            title_lines = wrap_render_lines(title, font_title, 1020, draw)
+            if len(title_lines) > 3:
+                font_title = get_render_font(36)
+                title_lines = wrap_render_lines(title, font_title, 1020, draw)
 
-        for b in bullets:
-            draw.ellipse([54, bullet_y + 5, 64, bullet_y + 15], fill=gold)
-            draw.text((74, bullet_y + 2), b, fill=(0, 0, 0, 200), font=font_bullet)
-            draw.text((72, bullet_y), b, fill=(226, 232, 240, 255), font=font_bullet)
-            bullet_y += 38
+            start_y = 135
+            line_sp = 58 if font_title.size >= 42 else 48
+            for i, line in enumerate(title_lines[:3]):
+                y = start_y + i * line_sp
+                draw.text((52, y + 2), line, fill=(0, 0, 0, 240), font=font_title)
+                draw.text((50, y), line, fill=accent_light if i == 0 else white, font=font_title)
 
-        # 8. Footer Bar: Tác giả & Hotline
-        font_footer = get_render_font(20)
-        font_hotline = get_render_font(24)
-        footer_box_y = height - 90
-        draw.rounded_rectangle([45, footer_box_y, width - 45, footer_box_y + 55], radius=10, fill=(15, 23, 42, 230), outline=(*gold[:3], 120), width=1)
-        
-        draw.text((65, footer_box_y + 16), "👤 Tác giả: Kỹ sư A Thành (Tổng Kho Duy Phong)", fill=text_muted, font=font_footer)
+            sep_y = start_y + len(title_lines[:3]) * line_sp + 22
+            draw.line([(50, sep_y), (460, sep_y)], fill=accent, width=3)
+            draw.ellipse([458, sep_y - 4, 466, sep_y + 4], fill=accent)
+
+            by = sep_y + 26
+            for b in bullets:
+                draw.ellipse([54, by + 5, 64, by + 15], fill=accent)
+                draw.text((74, by), b, fill=(230, 238, 248, 255), font=font_bullet)
+                by += 38
+
+        # Footer Bar chung
+        footer_box_y = height - 88
+        draw.rounded_rectangle([45, footer_box_y, width - 45, footer_box_y + 52], radius=10, fill=(15, 23, 42, 235), outline=(*accent[:3], 130), width=1)
+        draw.text((65, footer_box_y + 15), "👤 Tác giả: Kỹ sư A Thành (Tổng Kho Duy Phong)", fill=text_muted, font=font_footer)
         hotline = "0904.511.227"
         bbox_hl = draw.textbbox((0, 0), f"📞 Hotline: {hotline}", font=font_hotline)
-        draw.text((width - 65 - (bbox_hl[2] - bbox_hl[0]), footer_box_y + 14), f"📞 Hotline: {hotline}", fill=gold_light, font=font_hotline)
+        draw.text((width - 65 - (bbox_hl[2] - bbox_hl[0]), footer_box_y + 13), f"📞 Hotline: {hotline}", fill=accent_light, font=font_hotline)
 
         final_img = composed.convert("RGB")
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -949,6 +1028,7 @@ def create_luxury_graphic_banner(title: str, subtitle: str, output_path: str, hi
     except Exception as e:
         logger.error(f"Lỗi tạo Luxury Graphic Banner: {e}")
         return False
+
 
 def generate_image_sync(prompt: str) -> tuple[str, str]:
     """Tạo ảnh AI siêu tốc qua Pollinations.ai (0 VNĐ) hoặc Fallback Pillow Luxury Banner."""
@@ -1901,49 +1981,271 @@ async def get_briefing_status():
     })
 
 
+import html
+
+_LEAD_RATE_LIMIT = {}
+_LEAD_LOG_PATH = BASE_DIR / "data" / "leads-log.json"
+
+_LEAD_PROJECT_PROFILES = {
+    "a-thanh-bn": {
+        "title": "🔔 <b>CÓ LEAD / BÁO GIÁ MỚI — THIẾT BỊ ĐIỆN DUY PHONG BẮC NINH</b>",
+        "title_plain": "🔔 CÓ LEAD / BÁO GIÁ MỚI — THIẾT BỊ ĐIỆN DUY PHONG BẮC NINH",
+        "brand": "Tổng Kho Thiết Bị Điện Duy Phong Bắc Ninh",
+        "hotline": "0904.511.227 / 0968.599.951",
+        "default_address": "Bắc Ninh",
+    },
+    "itan-clone": {
+        "title": "🚢 <b>CÓ LEAD B2B MỚI — HOÀNG THỊNH LOGISTICS</b>",
+        "title_plain": "🚢 CÓ LEAD B2B MỚI — HOÀNG THỊNH LOGISTICS",
+        "brand": "Hoàng Thịnh Logistics",
+        "hotline": "0826.828.131 / 0968.599.951",
+        "default_address": "Hà Nội",
+    },
+    "1689": {
+        "title": "🛒 <b>CÓ ĐƠN / LEAD MỚI — SÀN TMĐT 1890.COM</b>",
+        "title_plain": "🛒 CÓ ĐƠN / LEAD MỚI — SÀN TMĐT 1890.COM",
+        "brand": "Sàn TMĐT 1890.COM",
+        "hotline": "0826.828.131 / 0968.599.951",
+        "default_address": "Toàn quốc",
+    },
+}
+
+
+def _normalize_vn_phone(raw_phone: str) -> str:
+    digits = re.sub(r"[\s.\-()]+", "", str(raw_phone or "").strip())
+    if digits.startswith("+84"):
+        digits = "0" + digits[3:]
+    elif digits.startswith("84") and len(digits) in (11, 12):
+        digits = "0" + digits[2:]
+    return digits
+
+
+def _is_valid_vn_phone(phone_digits: str) -> bool:
+    return bool(re.match(r"^(0(3|5|7|8|9)\d{8}|02\d{8,9})$", phone_digits))
+
+
+def _resolve_lead_admin_chat_ids() -> list:
+    ids = set(ADMIN_USER_IDS)
+    raw_chat_id = os.environ.get("ADMIN_CHAT_ID", "").strip()
+    if raw_chat_id:
+        for cid in raw_chat_id.split(","):
+            cid = cid.strip()
+            if cid.lstrip("-").isdigit():
+                ids.add(int(cid))
+    return sorted(ids)
+
+
+def _append_lead_log(entry: dict):
+    try:
+        _LEAD_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        existing = []
+        if _LEAD_LOG_PATH.exists():
+            try:
+                loaded = json.loads(_LEAD_LOG_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    existing = loaded
+            except Exception:
+                existing = []
+        existing.insert(0, entry)
+        existing = existing[:500]
+        _LEAD_LOG_PATH.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        logger.warning(f"Lỗi ghi leads-log.json: {e}")
+
+
+def _post_telegram_rest(token: str, payload_dict: dict) -> bool:
+    import urllib.request
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    body = json.dumps(payload_dict).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        return resp.status == 200
+
+
+def _send_telegram_rest_fallback(chat_id: int, html_text: str, plain_text: str = "") -> bool:
+    token = TELEGRAM_BOT_TOKEN or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    if not token:
+        return False
+    try:
+        return _post_telegram_rest(token, {
+            "chat_id": chat_id,
+            "text": html_text,
+            "parse_mode": "HTML"
+        })
+    except Exception as e:
+        logger.warning(f"Fallback Telegram REST HTML lỗi cho chat_id={chat_id}: {e} -> Thử lại plain-text")
+        try:
+            return _post_telegram_rest(token, {
+                "chat_id": chat_id,
+                "text": plain_text or html_text
+            })
+        except Exception as e2:
+            logger.warning(f"Fallback Telegram REST plain-text lỗi cho chat_id={chat_id}: {e2}")
+            return False
+
+
+@api.post("/api/lead-alert")
 @api.post("/api/lead")
 async def receive_website_lead(request: Request):
-    """Nhận đơn yêu cầu báo giá BOQ / Lead từ Website thietbidien-bacninh.com và bắn thẳng về Telegram."""
+    """Nhận Lead thời gian thực từ 3 dự án (a-thanh-bn | itan-clone | 1689), chống spam & bắn về Telegram Admin."""
     try:
         payload = await request.json()
+        if not isinstance(payload, dict):
+            return JSONResponse(status_code=400, content={"error": "Payload must be a JSON object"})
     except Exception:
         return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
 
-    name = str(payload.get("customerName") or "Khách hàng").strip()
-    phone = str(payload.get("customerPhone") or "").strip()
-    ctype = str(payload.get("customerType") or "Khách xây nhà").strip()
-    address = str(payload.get("projectAddress") or "Bắc Ninh").strip()
-    notes = str(payload.get("notes") or "").strip()
+    # 1. Lớp chống spam Honeypot
+    honeypot_val = str(payload.get("_hp") or payload.get("website_url") or "").strip()
+    if honeypot_val:
+        return JSONResponse(status_code=200, content={"status": "ignored", "reason": "honeypot"})
+
+    # 2. Lớp chống spam Rate-Limit IP in-memory (tối đa 5 lần / 60 giây, tự dọn key hết hạn chống phình RAM)
+    xff = request.headers.get("x-forwarded-for", "")
+    client_ip = xff.split(",")[0].strip() if xff else (request.client.host if request.client else "unknown")
+    now_ts = time.time()
+    if len(_LEAD_RATE_LIMIT) > 1000:
+        expired_ips = [ip for ip, hits in _LEAD_RATE_LIMIT.items() if not hits or (now_ts - hits[-1]) >= 60]
+        for ip in expired_ips:
+            _LEAD_RATE_LIMIT.pop(ip, None)
+    recent_hits = [ts for ts in _LEAD_RATE_LIMIT.get(client_ip, []) if now_ts - ts < 60]
+    if len(recent_hits) >= 5:
+        _LEAD_RATE_LIMIT[client_ip] = recent_hits
+        return JSONResponse(status_code=429, content={"status": "rate_limited", "error": "Quá giới hạn 5 yêu cầu/phút."})
+    recent_hits.append(now_ts)
+    _LEAD_RATE_LIMIT[client_ip] = recent_hits
+
+    # 3. Phân nhánh dự án cách ly tuyệt đối (DEF-09)
+    raw_project = str(payload.get("project") or payload.get("projectId") or "a-thanh-bn").strip().lower()
+    if raw_project in ("duy-phong", "duyphong", "dien-bac-ninh", "a-thanh-bn"):
+        project_id = "a-thanh-bn"
+    elif raw_project in ("hoangthinh", "hoangthinh-logistics", "logistics", "itan-clone"):
+        project_id = "itan-clone"
+    elif raw_project in ("1890", "1890.com", "1689"):
+        project_id = "1689"
+    else:
+        return JSONResponse(status_code=400, content={"error": f"Unsupported project: {raw_project}"})
+
+    profile = _LEAD_PROJECT_PROFILES[project_id]
+
+    # 4. Validate SĐT Việt Nam
+    raw_phone = str(payload.get("customerPhone") or payload.get("phone") or "").strip()
+    phone_norm = _normalize_vn_phone(raw_phone)
+    if not raw_phone or not _is_valid_vn_phone(phone_norm):
+        return JSONResponse(status_code=400, content={"error": "Số điện thoại Việt Nam không hợp lệ"})
+
+    name = str(payload.get("customerName") or payload.get("name") or "Khách hàng").strip()[:120]
+    ctype = str(payload.get("customerType") or payload.get("source") or "Khách Website").strip()[:80]
+    address = str(payload.get("projectAddress") or payload.get("address") or profile["default_address"]).strip()[:200]
+    notes = str(payload.get("notes") or payload.get("message") or "").strip()[:500]
+    source_url = str(payload.get("pageUrl") or "").strip()[:250]
     items = payload.get("items") or []
-    subtotal = payload.get("subtotalListed") or 0
+    if not isinstance(items, list):
+        items = []
+    try:
+        subtotal = int(float(payload.get("subtotalListed") or payload.get("estimatedTotal") or 0))
+    except Exception:
+        subtotal = 0
 
-    if not phone:
-        return JSONResponse(status_code=400, content={"error": "Missing phone"})
-
-    lines = [
-        "🔔 **CÓ ĐƠN BÁO GIÁ MỚI TỪ WEBSITE DUY PHONG!**",
-        f"👤 **Khách hàng:** {name} ({ctype})",
-        f"📞 **SĐT / Zalo:** `{phone}`",
-        f"📍 **Công trình:** {address}",
-        f"📦 **Số đầu mục:** {len(items)} món | **Tạm tính Catalog:** {int(subtotal):,} đ".replace(",", "."),
+    esc = lambda val: html.escape(str(val or ""))
+    lines_html = [
+        profile["title"],
+        f"🏷️ <b>Dự án:</b> <code>{esc(project_id)}</code> ({esc(profile['brand'])})",
+        f"👤 <b>Khách hàng:</b> {esc(name)} ({esc(ctype)})",
+        f"📞 <b>SĐT / Zalo:</b> <code>{esc(phone_norm)}</code>",
+        f"📍 <b>Khu vực / Địa chỉ:</b> {esc(address)}",
+        f"☎️ <b>Hotline phụ trách:</b> {esc(profile['hotline'])}",
     ]
+    lines_plain = [
+        profile["title_plain"],
+        f"🏷️ Dự án: {project_id} ({profile['brand']})",
+        f"👤 Khách hàng: {name} ({ctype})",
+        f"📞 SĐT / Zalo: {phone_norm}",
+        f"📍 Khu vực / Địa chỉ: {address}",
+        f"☎️ Hotline phụ trách: {profile['hotline']}",
+    ]
+    if items or subtotal > 0:
+        subtotal_fmt = f"{subtotal:,}".replace(",", ".")
+        lines_html.append(f"📦 <b>Đầu mục:</b> {len(items)} món | <b>Tạm tính:</b> {esc(subtotal_fmt)} đ")
+        lines_plain.append(f"📦 Đầu mục: {len(items)} món | Tạm tính: {subtotal_fmt} đ")
     if items:
-        lines.append("📝 **Một số vật tư chính:**")
+        lines_html.append("📝 <b>Chi tiết quan tâm:</b>")
+        lines_plain.append("📝 Chi tiết quan tâm:")
         for it in items[:6]:
-            lines.append(f"  • {it.get('name', 'Vật tư')} — SL: {it.get('qty', 1)} {it.get('unit', '')}")
+            if isinstance(it, dict):
+                it_name = str(it.get("name", "Sản phẩm"))
+                it_qty = str(it.get("qty", 1))
+                it_unit = str(it.get("unit", ""))
+                lines_html.append(f"  • {esc(it_name)} — SL: {esc(it_qty)} {esc(it_unit)}".strip())
+                lines_plain.append(f"  • {it_name} — SL: {it_qty} {it_unit}".strip())
         if len(items) > 6:
-            lines.append(f"  _...và {len(items) - 6} đầu mục khác_")
+            lines_html.append(f"  <i>...và {len(items) - 6} đầu mục khác</i>")
+            lines_plain.append(f"  ...và {len(items) - 6} đầu mục khác")
     if notes:
-        lines.append(f"💬 **Ghi chú:** {notes}")
+        lines_html.append(f"💬 <b>Nội dung:</b> {esc(notes)}")
+        lines_plain.append(f"💬 Nội dung: {notes}")
+    if source_url:
+        lines_html.append(f"🔗 <b>Nguồn:</b> {esc(source_url)}")
+        lines_plain.append(f"🔗 Nguồn: {source_url}")
 
-    msg_text = "\n".join(lines)
-    if bot_application and bot_application.bot:
-        try:
-            await bot_application.bot.send_message(chat_id=7574870612, text=msg_text, parse_mode="Markdown")
-        except Exception as e:
-            logger.warning(f"Lỗi gửi lead về Telegram: {e}")
+    msg_html = "\n".join(lines_html)
+    msg_plain = "\n".join(lines_plain)
+    admin_ids = _resolve_lead_admin_chat_ids()
+    delivered_via = "none"
+    delivered_count = 0
 
-    return JSONResponse(content={"status": "received", "items_count": len(items)})
+    for cid in admin_ids:
+        sent = False
+        if bot_application and bot_application.bot:
+            try:
+                await bot_application.bot.send_message(chat_id=cid, text=msg_html, parse_mode="HTML")
+                sent = True
+                delivered_via = "bot_application"
+            except Exception as e:
+                logger.warning(f"Lỗi gửi lead HTML qua bot_application tới {cid}: {e} -> Thử lại plain-text")
+                try:
+                    await bot_application.bot.send_message(chat_id=cid, text=msg_plain)
+                    sent = True
+                    delivered_via = "bot_application_plain"
+                except Exception as e2:
+                    logger.warning(f"Lỗi gửi lead plain-text qua bot_application tới {cid}: {e2}")
+        if not sent:
+            loop = asyncio.get_running_loop()
+            ok = await loop.run_in_executor(None, _send_telegram_rest_fallback, cid, msg_html, msg_plain)
+            if ok:
+                sent = True
+                delivered_via = "telegram_rest_fallback"
+        if sent:
+            delivered_count += 1
+
+    log_entry = {
+        "received_at": time.strftime("%Y-%m-%dT%H:%M:%S+07:00", time.gmtime(time.time() + 7 * 3600)),
+        "project": project_id,
+        "customer_name": name,
+        "customer_phone": phone_norm,
+        "customer_type": ctype,
+        "address": address,
+        "items_count": len(items),
+        "subtotal_vnd": subtotal,
+        "notes": notes,
+        "client_ip": client_ip,
+        "delivered_via": delivered_via,
+        "delivered_admins": delivered_count,
+    }
+    _append_lead_log(log_entry)
+
+    return JSONResponse(content={
+        "status": "received",
+        "project": project_id,
+        "items_count": len(items),
+        "delivered_admins": delivered_count,
+        "delivered_via": delivered_via,
+    })
 
 @api.get("/ping")
 @api.get("/healthz")
