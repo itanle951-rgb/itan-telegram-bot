@@ -1074,6 +1074,155 @@ def generate_image_sync(prompt: str) -> tuple[str, str]:
 # ==============================================================================
 # BỘ XỬ LÝ TELEGRAM BOT (POLLING ASYNC)
 # ==============================================================================
+PRODUCTS_CACHE = {"ts": 0, "items": []}
+
+def build_draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ DUYỆT ĐĂNG NGAY LÊN WEB", callback_data=f"approve_draft:{draft_id}"),
+            InlineKeyboardButton("❌ HỦY BỎ BẢN NHÁP", callback_data=f"cancel_draft:{draft_id}")
+        ],
+        [
+            InlineKeyboardButton("🔄 Đổi Ảnh & Bố Cục Khác", callback_data=f"regen_img:{draft_id}")
+        ]
+    ])
+
+def load_products_catalog_sync() -> list[dict]:
+    """Tải và cache 1.629 mã sản phẩm từ thietbidien-bacninh/js/products.js."""
+    now = time.time()
+    if PRODUCTS_CACHE["items"] and (now - PRODUCTS_CACHE["ts"]) < 3600:
+        return PRODUCTS_CACHE["items"]
+
+    raw_text = None
+    local_p = Path("E:/ANTIGRAVITY/a-thanh-bn/js/products.js")
+    if local_p.exists():
+        try:
+            raw_text = local_p.read_text(encoding="utf-8")
+        except Exception:
+            pass
+    if not raw_text:
+        try:
+            import requests
+            r = requests.get("https://raw.githubusercontent.com/itanle951-rgb/thietbidien-bacninh/main/js/products.js", timeout=10)
+            if r.status_code == 200:
+                raw_text = r.text
+        except Exception as e:
+            logger.warning(f"Lỗi tải products.js: {e}")
+
+    if raw_text:
+        try:
+            idx = raw_text.find("[")
+            end_idx = raw_text.rfind("]")
+            if idx != -1 and end_idx != -1:
+                items = json.loads(raw_text[idx:end_idx + 1])
+                PRODUCTS_CACHE["items"] = items
+                PRODUCTS_CACHE["ts"] = now
+                return items
+        except Exception as e:
+            logger.warning(f"Lỗi parse products.js: {e}")
+    return PRODUCTS_CACHE["items"]
+
+def compute_duyphong_estimate(area: int = 90, floors: int = 6) -> tuple[list[dict], int]:
+    """Tính khối lượng vật tư chuẩn hóa đơn thực tế 540m2 sàn Duy Phong."""
+    total_area = area * floors
+    scale = total_area / 540.0
+
+    def round_step(val, step, min_val):
+        return max(min_val, int(round(val / step) * step))
+
+    wire25 = round_step(14 * scale, 1, 2)
+    wire15 = round_step(10 * scale, 1, 2)
+    at63 = max(2, 1 + floors)
+
+    items = [
+        {"name": "Mặt 1 lỗ (Goneo/Sino)", "qty": round_step(60 * scale, 5, 5), "unit": "Cái", "price": 12460},
+        {"name": "Mặt 2 lỗ (Goneo/Sino)", "qty": round_step(200 * scale, 10, 10), "unit": "Cái", "price": 12460},
+        {"name": "Mặt 3 lỗ (Goneo/Sino)", "qty": round_step(50 * scale, 5, 5), "unit": "Cái", "price": 12460},
+        {"name": "Mặt át khối (Goneo/Pana)", "qty": round_step(50 * scale, 5, 5), "unit": "Cái", "price": 12460},
+        {"name": "Át khối 30A G8", "qty": round_step(50 * scale, 5, 5), "unit": "Cái", "price": 45000},
+        {"name": "Hạt công tắc 1 chiều", "qty": round_step(120 * scale, 10, 10), "unit": "Hạt", "price": 15836},
+        {"name": "Hạt công tắc 2 chiều", "qty": round_step(110 * scale, 10, 10), "unit": "Hạt", "price": 25828},
+        {"name": "Hạt ổ cắm 2 chấu", "qty": round_step(500 * scale, 20, 20), "unit": "Cái", "price": 27100},
+        {"name": "Hạt đèn báo", "qty": round_step(25 * scale, 5, 5), "unit": "Cái", "price": 27612},
+        {"name": "Át cài 2P 25A", "qty": round_step(25 * scale, 5, 2), "unit": "Cái", "price": 121982},
+        {"name": "Át cài 2P 32A", "qty": round_step(22 * scale, 2, 2), "unit": "Cái", "price": 121982},
+        {"name": "Át cài 2P 63A (Tổng)", "qty": at63, "unit": "Cái", "price": 148932},
+        {"name": "Đèn mắt trâu 110/12W RĐ", "qty": round_step(200 * scale, 10, 10), "unit": "Cái", "price": 95000},
+        {"name": "Đèn ốp tường 10W RĐ", "qty": round_step(40 * scale, 5, 4), "unit": "Cái", "price": 85000},
+        {"name": f"Dây Trần Phú ({wire25}c 2.5 + {wire15}c 1.5)", "qty": wire25 + wire15, "unit": "Cuộn", "price": 0, "subtotal": wire25 * 1250000 + wire15 * 780000},
+        {"name": "Ống ghen SP 20 & Vít mặt", "qty": round_step(70 * scale, 5, 10), "unit": "Cây/Lạng", "price": 18500},
+    ]
+    total_cat = sum(it.get("subtotal", it["qty"] * it["price"]) for it in items)
+    return items, int(total_cat)
+
+async def handle_price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Tra cứu nhanh giá trong 1.629 mã hàng qua /gia <từ khóa>."""
+    if not update.message:
+        return
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 *Lệnh tra giá nội bộ chỉ dành cho Chủ tịch Lê Minh Tân.*", parse_mode="Markdown")
+        return
+    query_str = " ".join(context.args).strip() if context.args else ""
+    if not query_str:
+        await update.message.reply_text("💡 Cách dùng: `/gia <tên sản phẩm>`\nVí dụ: `/gia at 63a`, `/gia brenna`, `/gia tran phu 2.5`", parse_mode="Markdown")
+        return
+
+    loop = asyncio.get_running_loop()
+    products = await loop.run_in_executor(None, load_products_catalog_sync)
+    tokens = [t for t in query_str.lower().split() if t]
+    matches = []
+    for prod in products:
+        hay = f"{prod.get('name', '')} {prod.get('brand', '')} {prod.get('sku', '')}".lower()
+        if all(tok in hay for tok in tokens):
+            matches.append(prod)
+        if len(matches) >= 6:
+            break
+
+    if not matches:
+        await update.message.reply_text(f"❌ Không tìm thấy mã hàng nào khớp với `{query_str}` trong kho {len(products)} sản phẩm.", parse_mode="Markdown")
+        return
+
+    lines = [f"🔍 **KẾT QUẢ TRA GIÁ NHANH (`{query_str}`):**\n"]
+    for i, m in enumerate(matches, 1):
+        price = int(m.get("price") or m.get("catalogPrice") or 0)
+        p_low = int(round(price * 0.90 / 1000) * 1000)
+        p_high = int(round(price * 0.97 / 1000) * 1000)
+        lines.append(
+            f"{i}. **{m.get('name')}** (`{m.get('brand', '')}`)\n"
+            f"   • ĐVT: {m.get('unit', 'Cái')} | Catalog: **{price:,} đ**\n"
+            f"   • Giá theo SL (tạm tính): **{p_low:,} – {p_high:,} đ**"
+        )
+    await update.message.reply_text("\n".join(lines).replace(",", "."), parse_mode="Markdown")
+
+async def handle_estimate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bóc tách dự toán nhanh chuẩn 540m2 qua /dutoan <m2> <số_tầng>."""
+    if not update.message:
+        return
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🔒 *Lệnh dự toán nhanh chỉ dành cho Chủ tịch Lê Minh Tân.*", parse_mode="Markdown")
+        return
+    args = context.args or []
+    try:
+        area = max(30, min(800, int(args[0]))) if len(args) >= 1 else 90
+        floors = max(1, min(10, int(args[1]))) if len(args) >= 2 else 6
+    except ValueError:
+        await update.message.reply_text("💡 Cách dùng: `/dutoan <diện_tích_sàn> <số_tầng>`\nVí dụ: `/dutoan 90 6` hoặc `/dutoan 80 4`", parse_mode="Markdown")
+        return
+
+    items, cat_total = compute_duyphong_estimate(area, floors)
+    est_min = int(round(cat_total * 0.90 / 100000) * 100000)
+    est_max = int(round(cat_total * 0.97 / 100000) * 100000)
+    lines = [
+        f"⚡ **DỰ TOÁN VẬT TƯ ĐIỆN ({area}m² × {floors} tầng = {area * floors}m² sàn)**",
+        "_(Chuẩn định mức thực tế Tổng Kho Duy Phong)_\n"
+    ]
+    for it in items:
+        lines.append(f"• {it['name']}: **{it['qty']} {it['unit']}**")
+    lines.append(f"\n💰 **Catalog tham khảo:** {cat_total:,} đ")
+    lines.append(f"✅ **Dự toán theo số lượng:** **{est_min:,} đ – {est_max:,} đ**")
+    lines.append("\n📞 Tổng Kho Duy Phong: 549 Ngô Gia Tự, TP. Bắc Ninh • Hotline: 0904.511.227")
+    await update.message.reply_text("\n".join(lines).replace(",", "."), parse_mode="Markdown")
+
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if is_admin(user.id):
@@ -1197,13 +1346,7 @@ async def handle_publish_command(update: Update, context: ContextTypes.DEFAULT_T
         f"• Bản nháp này **CHƯA ĐƯỢC ĐĂNG** lên website ngoài.\n"
         f"• Chủ tịch duyệt nội dung & ảnh bên dưới, nếu ưng ý xin bấm nút để hệ thống đẩy live lên GitHub Pages!"
     )
-    keyboard = [
-        [
-            InlineKeyboardButton("✅ DUYỆT ĐĂNG NGAY LÊN WEB", callback_data=f"approve_draft:{draft['draft_id']}"),
-            InlineKeyboardButton("❌ HỦY BỎ BẢN NHÁP", callback_data=f"cancel_draft:{draft['draft_id']}")
-        ]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    reply_markup = build_draft_keyboard(draft['draft_id'])
 
     try:
         with open(draft["img_path"], "rb") as photo_file:
@@ -1258,6 +1401,54 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         except Exception:
             await query.message.reply_text(confirm_text, parse_mode="Markdown")
 
+        # Tự động xuất Caption Facebook / Zalo để Chủ tịch copy đăng ngay
+        art = draft.get("article", {})
+        hl = art.get("banner_highlights") or []
+        hl_lines = "\n".join(f"✅ {h}" for h in hl[:3]) if hl else f"👉 {art.get('summary', '')}"
+        fb_caption = (
+            f"📣 **BÀI ĐĂNG FACEBOOK / ZALO (CHỈ VIỆC COPY & DÁN):**\n\n"
+            f"⚡ {res['title'].upper()}\n\n"
+            f"{hl_lines}\n\n"
+            f"📖 Xem chi tiết & bảng giá tại: {res['live_url']}\n"
+            f"🏠 Tổng Kho Thiết Bị Điện Duy Phong — 549 Ngô Gia Tự, P. Ninh Xá, TP. Bắc Ninh\n"
+            f"📞 Hotline / Zalo: 0904.511.227 • 0968.599.951"
+        )
+        await query.message.reply_text(fb_caption, parse_mode="Markdown")
+
+    elif data.startswith("regen_img:"):
+        draft_id = data.split("regen_img:")[1]
+        if draft_id not in PENDING_DRAFTS:
+            await query.message.reply_text("⚠️ *Bản nháp đã hết hạn hoặc đã xử lý.*", parse_mode="Markdown")
+            return
+        draft = PENDING_DRAFTS[draft_id]
+        art = draft["article"]
+        wait_msg = await query.message.reply_text("🔄 *Đang đổi ảnh & bố cục mới cho bản nháp...*", parse_mode="Markdown")
+        new_img_path = f"/tmp/web_images/{draft['slug']}_{int(time.time()) % 100000}.jpg"
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(
+            None,
+            create_luxury_graphic_banner,
+            art["title"],
+            draft["topic"],
+            new_img_path,
+            art.get("banner_highlights"),
+            art.get("image_prompt")
+        )
+        draft["img_path"] = new_img_path
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        caption = (
+            f"📋 **BẢN NHÁP (ĐÃ ĐỔI ẢNH & BỐ CỤC MỚI)**\n\n"
+            f"🌐 **Website đích:** {draft['site_name']}\n"
+            f"📰 **Tiêu đề:** {art['title']}\n"
+            f"🏷️ **Chuyên mục:** {art['category']}\n"
+            f"📝 **Tóm tắt:** {art['summary']}"
+        )
+        with open(new_img_path, "rb") as pf:
+            await query.message.reply_photo(photo=pf, caption=caption, reply_markup=build_draft_keyboard(draft_id), parse_mode="Markdown")
+
     elif data.startswith("cancel_draft:"):
         draft_id = data.split("cancel_draft:")[1]
         if draft_id in PENDING_DRAFTS:
@@ -1281,18 +1472,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             f"📝 **Tóm tắt:** {art['summary']}\n\n"
             f"🛡️ *Chủ tịch bấm nút bên dưới để duyệt đăng ngay:*"
         )
-        keyboard = [
-            [
-                InlineKeyboardButton("✅ DUYỆT ĐĂNG NGAY LÊN WEB", callback_data=f"approve_draft:{draft['draft_id']}"),
-                InlineKeyboardButton("❌ HỦY BỎ BẢN NHÁP", callback_data=f"cancel_draft:{draft['draft_id']}")
-            ]
-        ]
+        reply_markup = build_draft_keyboard(draft['draft_id'])
         try:
             await status_msg.delete()
         except Exception:
             pass
         with open(draft["img_path"], "rb") as f:
-            await query.message.reply_photo(photo=f, caption=caption, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+            await query.message.reply_photo(photo=f, caption=caption, reply_markup=reply_markup, parse_mode="Markdown")
 
     elif data == "act_report":
         report_text = generate_ai_response("báo cáo", user.first_name)
@@ -1671,6 +1857,8 @@ async def run_telegram_bot():
     bot_application.add_handler(CommandHandler("publish", handle_publish_command))
     bot_application.add_handler(CommandHandler("post", handle_publish_command))
     bot_application.add_handler(CommandHandler("morning", handle_morning_command))
+    bot_application.add_handler(CommandHandler("gia", handle_price_command))
+    bot_application.add_handler(CommandHandler("dutoan", handle_estimate_command))
     bot_application.add_handler(CallbackQueryHandler(handle_callback_query))
     bot_application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
@@ -1943,13 +2131,7 @@ async def trigger_publish_draft(key: str = "", topic: str = "", website: str = "
         f"• Bản nháp này **CHƯA ĐƯỢC ĐĂNG** lên website ngoài.\n"
         f"• Chủ tịch duyệt nội dung & ảnh bên dưới, nếu ưng ý xin bấm nút để hệ thống đẩy live lên GitHub Pages!"
     )
-    keyboard = [
-        [
-            InlineKeyboardButton("✅ DUYỆT ĐĂNG NGAY LÊN WEB", callback_data=f"approve_draft:{draft['draft_id']}"),
-            InlineKeyboardButton("❌ HỦY BỎ BẢN NHÁP", callback_data=f"cancel_draft:{draft['draft_id']}")
-        ]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    reply_markup = build_draft_keyboard(draft['draft_id'])
     with open(draft["img_path"], "rb") as photo_file:
         await bot_application.bot.send_photo(
             chat_id=7574870612,
