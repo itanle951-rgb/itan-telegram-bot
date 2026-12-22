@@ -2173,7 +2173,7 @@ _LEAD_PROJECT_PROFILES = {
         "title": "🔔 <b>CÓ LEAD / BÁO GIÁ MỚI — THIẾT BỊ ĐIỆN DUY PHONG BẮC NINH</b>",
         "title_plain": "🔔 CÓ LEAD / BÁO GIÁ MỚI — THIẾT BỊ ĐIỆN DUY PHONG BẮC NINH",
         "brand": "Tổng Kho Thiết Bị Điện Duy Phong Bắc Ninh",
-        "hotline": "0904.511.227 / 0968.599.951",
+        "hotline": "0968.599.951",
         "default_address": "Bắc Ninh",
     },
     "itan-clone": {
@@ -2217,22 +2217,57 @@ def _resolve_lead_admin_chat_ids() -> list:
     return sorted(ids)
 
 
-def _append_lead_log(entry: dict):
+_LEADS_ADMIN_KEY = os.environ.get("LEADS_ADMIN_KEY", "duyphong_admin_2026")
+
+
+def _lookup_ip_location(ip_addr: str) -> str:
+    """Tra cứu nhanh vị trí địa lý từ IP khách hàng (miễn phí, timeout 3s)."""
+    if not ip_addr or ip_addr in ("unknown", "127.0.0.1", "::1") or ip_addr.startswith(("10.", "192.168.", "172.")):
+        return ""
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            f"https://ipwho.is/{ip_addr}",
+            headers={"User-Agent": "DuyPhong-Lead-Geo/1.0"}
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("success"):
+                parts = [p for p in [data.get("city"), data.get("region"), data.get("country")] if p]
+                # Khử trùng lặp tên thành phố/tỉnh giống nhau
+                dedup = []
+                for p in parts:
+                    if p not in dedup:
+                        dedup.append(p)
+                return ", ".join(dedup)
+    except Exception:
+        pass
+    return ""
+
+
+def _load_leads_log() -> list:
+    try:
+        if _LEAD_LOG_PATH.exists():
+            loaded = json.loads(_LEAD_LOG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                return loaded
+    except Exception:
+        pass
+    return []
+
+
+def _save_leads_log(entries: list):
     try:
         _LEAD_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        existing = []
-        if _LEAD_LOG_PATH.exists():
-            try:
-                loaded = json.loads(_LEAD_LOG_PATH.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    existing = loaded
-            except Exception:
-                existing = []
-        existing.insert(0, entry)
-        existing = existing[:500]
-        _LEAD_LOG_PATH.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+        _LEAD_LOG_PATH.write_text(json.dumps(entries[:500], ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as e:
         logger.warning(f"Lỗi ghi leads-log.json: {e}")
+
+
+def _append_lead_log(entry: dict):
+    existing = _load_leads_log()
+    existing.insert(0, entry)
+    _save_leads_log(existing)
 
 
 def _post_telegram_rest(token: str, payload_dict: dict) -> bool:
@@ -2405,16 +2440,34 @@ async def receive_website_lead(request: Request):
         if sent:
             delivered_count += 1
 
+    # Tra cứu vị trí theo IP nếu khách chưa nhập rõ hoặc để bổ sung vị trí thực tế
+    loop_geo = asyncio.get_running_loop()
+    ip_location = str(payload.get("ipLocation") or payload.get("detectedLocation") or "").strip()[:180]
+    if not ip_location:
+        ip_location = await loop_geo.run_in_executor(None, _lookup_ip_location, client_ip)
+    full_location = address
+    if ip_location and ip_location.lower() not in address.lower():
+        if address in (profile["default_address"], "Bắc Ninh", "Bắc Ninh & lân cận", "Khu vực Bắc Ninh"):
+            full_location = ip_location
+        else:
+            full_location = f"{address} (IP: {ip_location})"
+
+    lead_id = f"lead_{int(time.time() * 1000)}"
     log_entry = {
+        "id": lead_id,
         "received_at": time.strftime("%Y-%m-%dT%H:%M:%S+07:00", time.gmtime(time.time() + 7 * 3600)),
         "project": project_id,
         "customer_name": name,
         "customer_phone": phone_norm,
         "customer_type": ctype,
         "address": address,
+        "ip_location": ip_location,
+        "location_display": full_location,
+        "source_url": source_url,
         "items_count": len(items),
         "subtotal_vnd": subtotal,
         "notes": notes,
+        "status": "Chờ gọi",
         "client_ip": client_ip,
         "delivered_via": delivered_via,
         "delivered_admins": delivered_count,
@@ -2423,11 +2476,49 @@ async def receive_website_lead(request: Request):
 
     return JSONResponse(content={
         "status": "received",
+        "id": lead_id,
         "project": project_id,
+        "location": full_location,
         "items_count": len(items),
         "delivered_admins": delivered_count,
         "delivered_via": delivered_via,
     })
+
+
+@api.get("/api/leads")
+async def get_website_leads(project: str = "a-thanh-bn", key: str = ""):
+    """Trả về danh sách SĐT khách để lại kèm vị trí cho trang Quản trị nội bộ /admin/."""
+    if key != _LEADS_ADMIN_KEY:
+        return JSONResponse(status_code=403, content={"error": "Forbidden"})
+    all_leads = _load_leads_log()
+    proj = (project or "a-thanh-bn").strip().lower()
+    filtered = [x for x in all_leads if str(x.get("project", "")).lower() == proj]
+    return JSONResponse(content={"status": "ok", "count": len(filtered), "leads": filtered})
+
+
+@api.post("/api/leads/status")
+async def update_website_lead_status(request: Request):
+    """Cập nhật trạng thái chăm sóc SĐT (Chờ gọi / Đã gọi / Đã chốt) từ /admin/."""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
+    if str(body.get("key") or "") != _LEADS_ADMIN_KEY:
+        return JSONResponse(status_code=403, content={"error": "Forbidden"})
+    lead_id = str(body.get("id") or "").strip()
+    new_status = str(body.get("status") or "Đã gọi").strip()[:50]
+    if not lead_id:
+        return JSONResponse(status_code=400, content={"error": "Missing id"})
+    leads = _load_leads_log()
+    updated = False
+    for item in leads:
+        if str(item.get("id")) == lead_id:
+            item["status"] = new_status
+            updated = True
+            break
+    if updated:
+        _save_leads_log(leads)
+    return JSONResponse(content={"status": "ok", "updated": updated})
 
 @api.get("/ping")
 @api.get("/healthz")
